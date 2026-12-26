@@ -69,14 +69,20 @@ static void linear(const float *x, const float *weights, int ci, int co, float *
     }
 }
 
-static void gate(float *x, int pixels, int c, const float *g) {
-    for (int i = 0; i < pixels; i++, x += c) {
-        for (int j = 0; j < c; j++)
-            x[j] *= g[j];
-    }
+static void gate_op(network *net, int scale, float *x, int c, const float *g) {
+    op a = {0};
+    a.type = GATE;
+    a.w = W / scale;
+    a.h = H / scale;
+    a.ci = c;
+    a.co = c;
+    a.x = x;
+    a.out = x;
+    a.weights = g;
+    bubble_net_execute(net->detector, &a);
 }
 
-static void squeeze(network *net, float *x, int pixels, int c, int hidden) {
+static void squeeze(network *net, int scale, float *x, int pixels, int c, int hidden) {
     float avg[576];
     float mid[144];
     average(x, pixels, c, avg);
@@ -88,7 +94,7 @@ static void squeeze(network *net, float *x, int pixels, int c, int hidden) {
     linear(mid, take(net, (hidden + 1) * c), hidden, c, avg);
     for (int i = 0; i < c; i++)
         avg[i] = fminf(1, fmaxf(0, (avg[i] + 3) * (1.0f / 6)));
-    gate(x, pixels, c, avg);
+    gate_op(net, scale, x, c, avg);
 }
 
 static void attention(network *net, float *x) {
@@ -98,7 +104,7 @@ static void attention(network *net, float *x) {
     average(x, HALF, 16, avg + 1);
     for (int i = 0; i < 16; i++)
         g[i] = sigmoid(avg[i] * w[0] + avg[i + 1] * w[1] + avg[i + 2] * w[2]);
-    gate(x, HALF, 16, g);
+    gate_op(net, 2, x, 16, g);
 }
 
 typedef struct {
@@ -139,17 +145,6 @@ static void decode(network *net, int scale, const float *x, const float *skip, f
     point(net, scale, tmp, out, co, co, RELU, NULL);
 }
 
-static float filter(const float *g, int x, int y, const float *weights) {
-    float v = weights[9];
-    for (int j = -1; j <= 1; j++) {
-        for (int i = -1; i <= 1; i++) {
-            if ((unsigned)(y + j) < H / 2 && (unsigned)(x + i) < W / 2)
-                v += g[3 * ((y + j) * (W / 2) + x + i)] * weights[(j + 1) * 3 + i + 1];
-        }
-    }
-    return v;
-}
-
 static void heads(network *net, float *feat, float *arena) {
     const float *mask = take(net, 17);
     const float *conf = take(net, 17);
@@ -158,27 +153,29 @@ static void heads(network *net, float *feat, float *arena) {
     const float *projection = take(net, 8 * 3 + 3);
     const float *tail = take(net, 10);
     const float *boundary = take(net, 10);
-    for (int i = 0; i < HALF; i++)
-        linear(arena + 8 * i, projection, 8, 3, g + 3 * i);
+    op p = {0};
+    p.type = HEAD_PROJ;
+    p.w = W / 2;
+    p.h = H / 2;
+    p.x = arena;
+    p.out = g;
+    p.weights = projection;
+    bubble_net_execute(net->detector, &p);
 
     /* Reuse projection storage for two interleaved half-resolution logits.
        Boundary is only needed internally to correct the mask. */
-    for (int y = 0; y < H / 2; y++) {
-        for (int x = 0; x < W / 2; x++) {
-            int i = y * (W / 2) + x;
-            float b = filter(g, x, y, boundary);
-            float t = filter(g + 1, x, y, tail);
-            float m = mask[16];
-            float c = conf[16];
-            for (int j = 0; j < 16; j++) {
-                float f = feat[16 * i + j];
-                m += (f - b + t) * mask[j];
-                c += f * conf[j];
-            }
-            arena[2 * i] = m;
-            arena[2 * i + 1] = c;
-        }
-    }
+    op a = {0};
+    a.type = HEADS;
+    a.w = W / 2;
+    a.h = H / 2;
+    a.x = feat;
+    a.skip = g;
+    a.out = arena;
+    a.weights = boundary;
+    a.bias = tail;
+    a.dw = mask;
+    a.db = conf;
+    bubble_net_execute(net->detector, &a);
 }
 
 void bubble_net_forward(bubble_detector *detector) {
@@ -204,7 +201,7 @@ void bubble_net_forward(bubble_detector *detector) {
         scale *= l.stride;
         depth(&net, scale, i ? b : x, a, l.expansion, l.k, l.stride, 1, act);
         if (l.squeeze)
-            squeeze(&net, a, N / (scale * scale), l.expansion, l.squeeze);
+            squeeze(&net, scale, a, N / (scale * scale), l.expansion, l.squeeze);
         float *dst = i == 0 ? s2 : i == 2 ? s3 : i == 7 ? s4 : res;
         point(&net, scale, a, dst, l.expansion, l.output, LINEAR,
               l.stride == 1 && ci == l.output ? x : NULL);

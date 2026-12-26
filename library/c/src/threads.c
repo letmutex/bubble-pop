@@ -13,6 +13,8 @@ typedef HANDLE thread;
 #define ENTRY DWORD WINAPI
 #else
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 typedef pthread_mutex_t mutex;
 typedef pthread_cond_t cond;
 typedef pthread_t thread;
@@ -22,6 +24,14 @@ typedef pthread_t thread;
 #define WAKE pthread_cond_broadcast
 #define ENTRY void *
 #endif
+
+static inline void cpu_pause(void) {
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
 
 typedef struct {
     pool *p;
@@ -33,15 +43,25 @@ struct pool {
     mutex lock;
     cond start;
     cond done;
+#ifdef _WIN32
     unsigned generation;
-    int count;
     int pending;
     int stop;
+#else
+    atomic_uint generation;
+    atomic_int pending;
+    atomic_int next_row;
+    atomic_int stop;
+    atomic_int sleeping;
+#endif
+    int count;
+    int chunk;
     worker workers[MAX_THREADS - 1];
     const op *job;
     bubble_detector *detector;
 };
 
+#ifdef _WIN32
 static void rows(pool *p, int id) {
     const op *a = p->job;
     p->detector->run(a, a->h * id / p->count, a->h * (id + 1) / p->count,
@@ -68,12 +88,65 @@ static ENTRY work(void *arg) {
     UNLOCK(&p->lock);
     return 0;
 }
+#else
+static void run_chunks(pool *p, int id) {
+    const op *a = p->job;
+    float *scratch = p->detector->scratch + id * SCRATCH;
+    int h = a->h;
+    int chunk = p->chunk;
+    kernel run = p->detector->run;
+    for (;;) {
+        int first = atomic_fetch_add_explicit(&p->next_row, chunk, memory_order_relaxed);
+        if (first >= h)
+            break;
+        int end = first + chunk;
+        if (end > h)
+            end = h;
+        run(a, first, end, scratch);
+    }
+}
+
+static ENTRY work(void *arg) {
+    worker *w = arg;
+    pool *p = w->p;
+    unsigned seen = 0;
+    for (;;) {
+        int spins = 0;
+        while (!atomic_load_explicit(&p->stop, memory_order_relaxed) &&
+               atomic_load_explicit(&p->generation, memory_order_acquire) == seen) {
+            if (++spins < 4000) {
+                cpu_pause();
+                continue;
+            }
+            LOCK(&p->lock);
+            atomic_fetch_add_explicit(&p->sleeping, 1, memory_order_acq_rel);
+            while (!atomic_load_explicit(&p->stop, memory_order_relaxed) &&
+                   atomic_load_explicit(&p->generation, memory_order_acquire) == seen) {
+                WAIT(&p->start, &p->lock);
+            }
+            atomic_fetch_sub_explicit(&p->sleeping, 1, memory_order_relaxed);
+            UNLOCK(&p->lock);
+            break;
+        }
+        if (atomic_load_explicit(&p->stop, memory_order_acquire))
+            break;
+        seen = atomic_load_explicit(&p->generation, memory_order_acquire);
+        run_chunks(p, w->id);
+        atomic_fetch_sub_explicit(&p->pending, 1, memory_order_release);
+    }
+    return 0;
+}
+#endif
 
 void bubble_pool_free(pool *p) {
     if (!p)
         return;
     LOCK(&p->lock);
+#ifdef _WIN32
     p->stop = 1;
+#else
+    atomic_store_explicit(&p->stop, 1, memory_order_release);
+#endif
     WAKE(&p->start);
     UNLOCK(&p->lock);
     for (int i = 0; i < p->count - 1; i++) {
@@ -144,6 +217,7 @@ void bubble_net_execute(bubble_detector *detector, const op *layer) {
         detector->run(layer, 0, layer->h, detector->scratch);
         return;
     }
+#ifdef _WIN32
     LOCK(&p->lock);
     p->job = layer;
     p->detector = detector;
@@ -156,4 +230,25 @@ void bubble_net_execute(bubble_detector *detector, const op *layer) {
     while (p->pending)
         WAIT(&p->done, &p->lock);
     UNLOCK(&p->lock);
+#else
+    int chunk = (layer->h + p->count * 8 - 1) / (p->count * 8);
+    if (layer->type == DECODE && chunk < 16)
+        chunk = 16;
+    if (chunk < 1)
+        chunk = 1;
+    p->job = layer;
+    p->detector = detector;
+    p->chunk = chunk;
+    atomic_store_explicit(&p->next_row, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->pending, p->count - 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->generation, 1, memory_order_release);
+    if (atomic_load_explicit(&p->sleeping, memory_order_acquire) > 0) {
+        LOCK(&p->lock);
+        WAKE(&p->start);
+        UNLOCK(&p->lock);
+    }
+    run_chunks(p, 0);
+    while (atomic_load_explicit(&p->pending, memory_order_acquire) > 0)
+        cpu_pause();
+#endif
 }

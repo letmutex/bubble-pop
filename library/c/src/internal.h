@@ -32,6 +32,9 @@ typedef enum {
     STEM,
     DENSE,
     DECODE,
+    HEAD_PROJ,
+    HEADS,
+    GATE,
 } kind;
 
 typedef struct {
