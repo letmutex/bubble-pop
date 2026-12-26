@@ -31,7 +31,7 @@ The following measurements compare the runtimes.
 Add dependency:
 
 ```kotlin
-val bubblePopVersion = "1.1.0"
+val bubblePopVersion = "1.1.1"
 // Core detector API
 implementation("io.github.letmutex:bubblepop:$bubblePopVersion")
 
