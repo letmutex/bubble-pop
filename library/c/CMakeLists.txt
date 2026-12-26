@@ -10,7 +10,6 @@ add_library(bubblepop
     src/bubblepop.c
     src/threads.c
     src/model.c
-    src/kernels.c
     src/preprocess.c
     src/postprocess.c
 )
@@ -26,6 +25,10 @@ if(BUILD_SHARED_LIBS)
         PRIVATE BUBBLE_DETECTOR_BUILD
         PUBLIC BUBBLE_DETECTOR_SHARED
     )
+    # Retain debug symbols in Debug and RelWithDebInfo builds.
+    if(ANDROID OR MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(bubblepop PRIVATE "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-s>")
+    endif()
 endif()
 
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" arch)
@@ -35,6 +38,7 @@ elseif(CMAKE_OSX_ARCHITECTURES)
     string(TOLOWER "${CMAKE_OSX_ARCHITECTURES}" arch)
 endif()
 
+set(neon_only OFF)
 if(BUBBLE_DETECTOR_SIMD AND arch MATCHES "^(x86_64|amd64|x64|arm64|aarch64)$")
     add_library(bubblepop_vector OBJECT src/kernels.c)
     target_include_directories(bubblepop_vector PRIVATE include)
@@ -44,6 +48,7 @@ if(BUBBLE_DETECTOR_SIMD AND arch MATCHES "^(x86_64|amd64|x64|arm64|aarch64)$")
         C_VISIBILITY_PRESET hidden
     )
     if(arch MATCHES "^(arm64|aarch64)$")
+        set(neon_only ON)
         target_compile_definitions(bubblepop_vector PRIVATE BUBBLE_KERNEL_NEON)
         target_compile_definitions(bubblepop PRIVATE BUBBLE_DETECTOR_NEON)
     else()
@@ -56,6 +61,30 @@ if(BUBBLE_DETECTOR_SIMD AND arch MATCHES "^(x86_64|amd64|x64|arm64|aarch64)$")
         endif()
     endif()
     target_sources(bubblepop PRIVATE $<TARGET_OBJECTS:bubblepop_vector>)
+endif()
+
+if(neon_only)
+    # All convolution code is in bubblepop_vector. Keep Clang from cloning
+    # and unrolling the format-specific input loops in the remaining code.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+        target_compile_options(bubblepop PRIVATE "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-Os>")
+        if(ANDROID)
+            # Use inline Armv8 atomics for the worker counters. Otherwise
+            # these few operations pull CPU feature detection into the .so.
+            include(CheckCCompilerFlag)
+            check_c_compiler_flag("-mno-outline-atomics" BUBBLE_HAS_INLINE_ATOMICS)
+            if(BUBBLE_HAS_INLINE_ATOMICS)
+                target_compile_options(bubblepop PRIVATE -mno-outline-atomics)
+            endif()
+        endif()
+    endif()
+else()
+    target_sources(bubblepop PRIVATE src/kernels.c)
+    # Avoid excessive unrolling of the portable fallback. The separate
+    # AVX2 object keeps the toolchain's full release optimization level.
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+        target_compile_options(bubblepop PRIVATE "$<$<CONFIG:Release>:-O2>")
+    endif()
 endif()
 
 if(BUBBLE_DETECTOR_TESTS)
@@ -73,5 +102,8 @@ if(BUBBLE_DETECTOR_TESTS)
         add_executable(bubblepop_bench tests/benchmark.c)
         target_include_directories(bubblepop_bench PRIVATE src)
         target_link_libraries(bubblepop_bench PRIVATE bubblepop)
+        if(neon_only)
+            target_compile_definitions(bubblepop_bench PRIVATE BUBBLE_DETECTOR_NEON)
+        endif()
     endif()
 endif()

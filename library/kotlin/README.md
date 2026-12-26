@@ -17,9 +17,9 @@ The following measurements compare the runtimes.
 |  | BubblePop C | BubblePop | YOLO11n-seg |
 | :--- | :--- | :--- | :--- |
 | Format | Custom FP16 | LiteRT FP 16 | LiteRT FP 16 |
-| Shared library size <br>(arm64-v8a) | 47.1 KB | 6.73 MB + 400KB | 6.73 MB + 400KB |
+| Shared library size <br>(arm64-v8a) | 30.23 KB | 6.73 MB + 400KB | 6.73 MB + 400KB |
 | Model weights size | 1.76 MB | 1.84 MB | 5.85 MB |
-| Inference time (CPU) | ~100ms | ~110ms | ~920ms |
+| Inference time (CPU) | ~80ms | ~110ms | ~920ms |
 | Inference time (GPU) | - | ~40ms | ~310ms |
 | Input size | 768x1024 | 768x1024 | 1600x1600 |
 | Mask quality | High | High | High+ |

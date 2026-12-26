@@ -39,7 +39,11 @@ for page, expected in (("page-1.jpg", 10), ("page-2.jpg", 7)):
         print(result.strip())
         assert int(result.split()[0]) == expected
         pixels.tofile(gray)
+        # Row buffers are private to each worker, including at strip boundaries.
+        subprocess.run([binary, weights, "1", "1", gray, logits], check=True)
+        single = logits.read_bytes()
         subprocess.run([binary, weights, "2", "1", gray, logits], check=True)
+        assert logits.read_bytes() == single, f"{page}: logits changed with thread count"
         half = np.fromfile(logits, dtype=np.float32).reshape(512,384,2)
     # Bilinear interpolation of logits, before applying sigmoid.
     result = np.stack([np.asarray(Image.fromarray(half[:,:,i]).resize(

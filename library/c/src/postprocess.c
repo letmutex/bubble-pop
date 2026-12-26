@@ -1,6 +1,8 @@
 #include "internal.h"
 
 enum {
+    PITCH = W + 2,
+    PADDED = PITCH * (H + 2),
     MAX_TRACE = 2 * N,
     KEEP = 1 << 24,
 };
@@ -11,8 +13,7 @@ typedef struct {
 } segment;
 
 typedef struct {
-    float mask[N];
-    uint8_t state[N];
+    uint8_t state[PADDED];
     int queue[N];
     int path[MAX_TRACE];
     segment stack[MAX_TRACE];
@@ -23,23 +24,21 @@ typedef struct {
 _Static_assert(sizeof(workspace) <= (ARENA - 2 * HALF) * sizeof(float),
                "postprocess scratch overflow");
 
+static inline float interpolate(float p, float q, float r, float s) {
+    float a = .75f * p + .25f * q;
+    float b = .75f * r + .25f * s;
+    return .75f * a + .25f * b;
+}
+
 static inline float upsample(const float *p, int x, int y) {
     int i = (y / 2) * (W / 2) + x / 2;
     int dx = x == 0 || x == W - 1 ? 0 : (x % 2 ? 1 : -1);
     int dy = y == 0 || y == H - 1 ? 0 : (y % 2 ? W / 2 : -W / 2);
-    float a = .75f * p[2 * i] + .25f * p[2 * (i + dx)];
-    float b = .75f * p[2 * (i + dy)] + .25f * p[2 * (i + dy + dx)];
-    return .75f * a + .25f * b;
+    return interpolate(p[2 * i], p[2 * (i + dx)], p[2 * (i + dy)], p[2 * (i + dy + dx)]);
 }
 
-static const int dx[] = {0, 1, 1, 1, 0, -1, -1, -1};
-static const int dy[] = {-1, -1, 0, 1, 1, 1, 0, -1};
-
-static int neighbor(int p, int d) {
-    int x = p % W + dx[d];
-    int y = p / W + dy[d];
-    return (unsigned)x < W && (unsigned)y < H ? y * W + x : -1;
-}
+/* A zero border lets both flood fill and tracing use fixed offsets. */
+static const int offset[] = {-PITCH, 1 - PITCH, 1, PITCH + 1, PITCH, PITCH - 1, -1, -PITCH - 1};
 
 /* Moore trace, stopping on the first repeated directed edge. This also
    terminates on one-pixel tails that return with a different backtrack. */
@@ -53,8 +52,8 @@ static int trace(workspace *ws, int start) {
         int dir = 0;
         for (int step = 1; step <= 8; step++) {
             dir = (back + step) & 7;
-            next = neighbor(p, dir);
-            if (next >= 0 && ws->state[next] == 2)
+            next = p + offset[dir];
+            if (ws->state[next] == 2)
                 break;
             next = -1;
         }
@@ -62,7 +61,8 @@ static int trace(workspace *ws, int start) {
             break;
         if (n == MAX_TRACE)
             return -1;
-        ws->path[n++] = p;
+        /* The simplifier works in unpadded image coordinates. */
+        ws->path[n++] = (p / PITCH - 1) * W + (p % PITCH - 1);
         if (second < 0)
             second = next;
         back = (dir + 6 - (dir & 1)) & 7;
@@ -154,12 +154,22 @@ static float normalized(int x, int offset, int size) {
 
 int bubble_detector_extract(float *logits, letterbox box, float threshold, bubble_result *result) {
     workspace *ws = (workspace *)(logits + 2 * HALF);
+    memset(ws->state, 0, PITCH);
+    memset(ws->state + (H + 1) * PITCH, 0, PITCH);
     for (int y = 0; y < H; y++) {
-        for (int x = 0; x < W; x++) {
-            int p = y * W + x;
-            float m = upsample(logits, x, y);
-            ws->mask[p] = m;
-            ws->state[p] = m >= 0;
+        /* Adjacent odd/even outputs interpolate the same four input pixels. */
+        int dy = y == 0 || y == H - 1 ? 0 : (y % 2 ? 1 : -1);
+        const float *a = logits + (y / 2) * W;
+        const float *b = a + dy * W;
+        int start = (y + 1) * PITCH + 1;
+        uint8_t *state = ws->state + start;
+        state[-1] = state[W] = 0;
+        state[0] = upsample(logits, 0, y) >= 0;
+        state[W - 1] = upsample(logits, W - 1, y) >= 0;
+        for (int x = 1; x < W - 1; x += 2) {
+            float p = a[x - 1], q = a[x + 1], r = b[x - 1], s = b[x + 1];
+            state[x] = interpolate(p, q, r, s) >= 0;
+            state[x + 1] = interpolate(q, p, s, r) >= 0;
         }
     }
 
@@ -168,29 +178,36 @@ int bubble_detector_extract(float *logits, letterbox box, float threshold, bubbl
     int total = 0;
     int used = 0;
 
-    for (int p = 0; p < N; p++) {
+    for (int p = PITCH + 1; p < PADDED - PITCH - 1; p++) {
         if (ws->state[p] != 1)
             continue;
         int n = 1;
         ws->queue[0] = p;
         ws->state[p] = 2;
-        double m = 0;
-        double c = 0;
         for (int i = 0; i < n; i++) {
             int q = ws->queue[i];
-            m += sigmoid(ws->mask[q]);
-            c += sigmoid(upsample(logits + 1, q % W, q / W));
             for (int j = 0; j < 8; j++) {
-                int next = neighbor(q, j);
-                if (next >= 0 && ws->state[next] == 1) {
+                int next = q + offset[j];
+                if (ws->state[next] == 1) {
                     ws->state[next] = 2;
                     ws->queue[n++] = next;
                 }
             }
         }
 
+        /* Only score large enough components. Recomputing foreground logits
+           avoids writing and rereading a full-resolution float mask. */
+        if (n < minimum || n < 3)
+            continue;
+        double m = 0, c = 0;
+        for (int i = 0; i < n; i++) {
+            int q = ws->queue[i];
+            int x = q % PITCH - 1, y = q / PITCH - 1;
+            m += sigmoid(upsample(logits, x, y));
+            c += sigmoid(upsample(logits + 1, x, y));
+        }
         float score = (float)((m + c) / (2 * n));
-        if (n < minimum || score < threshold || n < 3)
+        if (score < threshold)
             continue;
 
         int len = trace(ws, p);

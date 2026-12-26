@@ -1,6 +1,14 @@
 #include "internal.h"
 #include <assert.h>
 
+#ifdef BUBBLE_DETECTOR_NEON
+#ifdef _MSC_VER
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#endif
+
 /* Consume export_c parameters in registration order, independent of execution order. */
 typedef struct {
     bubble_detector *detector;
@@ -45,14 +53,21 @@ static void depth(network *net, int scale, const float *x, float *out, int c, in
 }
 
 static void average(const float *x, int pixels, int c, float *out) {
+    /* Every channel count passed by squeeze and attention is a multiple of 8. */
+    assert(c % 8 == 0);
     /* Chunking bounds accumulation error for large high-resolution maps. */
     double sum[576] = {0};
     float block[576];
     for (int i = 0; i < pixels; i += 256) {
         memset(block, 0, c * sizeof(float));
         for (int j = i; j < i + 256 && j < pixels; j++, x += c) {
+#ifdef BUBBLE_DETECTOR_NEON
+            for (int k = 0; k < c; k += 4)
+                vst1q_f32(block + k, vaddq_f32(vld1q_f32(block + k), vld1q_f32(x + k)));
+#else
             for (int k = 0; k < c; k++)
                 block[k] += x[k];
+#endif
         }
         for (int k = 0; k < c; k++)
             sum[k] += block[k];
@@ -121,16 +136,18 @@ static const block encoder[] = {
     {288, 96, 5, 2, 72}, {576, 96, 5, 1, 144}, {576, 96, 5, 1, 144},
 };
 
-static void decode(network *net, int scale, const float *x, const float *skip, float *out,
-                   float *tmp, int ci, int cs, int co) {
-    /* Resize + skip concatenation + first depthwise/pointwise pair stream
-       through per-worker row buffers instead of a full fused feature map. */
+/* Stream the depthwise result to the pointwise kernel through one worker
+   row. With a skip input, resize and concatenate into rolling rows first. */
+static void separable(network *net, int scale, const float *x, const float *skip, float *out,
+                      int ci, int cs, int co) {
     op a = {0};
-    a.type = DECODE;
+    a.type = skip ? DECODE : SEPARABLE;
     a.w = W / scale;
     a.h = H / scale;
     a.ci = ci;
     a.co = co;
+    a.k = 3;
+    a.stride = a.dilation = 1;
     a.fused = ci + cs;
     a.x = x;
     a.skip = skip;
@@ -141,29 +158,35 @@ static void decode(network *net, int scale, const float *x, const float *skip, f
     a.weights = take(net, a.fused * co);
     a.bias = take(net, co);
     bubble_net_execute(net->detector, &a);
-    depth(net, scale, out, tmp, co, 3, 1, 1, RELU);
-    point(net, scale, tmp, out, co, co, RELU, NULL);
+}
+
+static void decode(network *net, int scale, const float *x, const float *skip, float *tmp,
+                   float *out, int ci, int cs, int co) {
+    separable(net, scale, x, skip, tmp, ci, cs, co);
+    separable(net, scale, tmp, NULL, out, co, 0, co);
 }
 
 static void heads(network *net, float *feat, float *arena) {
     const float *mask = take(net, 17);
     const float *conf = take(net, 17);
-    float *g = arena + HALF * 8;
-    point(net, 2, feat, arena, 16, 8, RELU, NULL);
-    const float *projection = take(net, 8 * 3 + 3);
-    const float *tail = take(net, 10);
-    const float *boundary = take(net, 10);
+    float *g = arena + HALF * 2;
     op p = {0};
     p.type = HEAD_PROJ;
     p.w = W / 2;
     p.h = H / 2;
-    p.x = arena;
+    p.x = feat;
     p.out = g;
-    p.weights = projection;
+    p.ci = 16;
+    p.co = 8;
+    p.act = RELU;
+    p.weights = take(net, 16 * 8);
+    p.bias = take(net, 8);
+    p.projection = take(net, 8 * 3 + 3);
+    const float *tail = take(net, 10);
+    const float *boundary = take(net, 10);
     bubble_net_execute(net->detector, &p);
 
-    /* Reuse projection storage for two interleaved half-resolution logits.
-       Boundary is only needed internally to correct the mask. */
+    /* Keep the projection after the two interleaved logits until all rows finish. */
     op a = {0};
     a.type = HEADS;
     a.w = W / 2;
@@ -215,12 +238,11 @@ void bubble_net_forward(bubble_detector *detector) {
     point(&net, 32, a, res, 120, 96, RELU, res);
 
     /* After the first streamed pair, each decoder may overwrite its input. */
-    decode(&net, 16, res, s4, b, a, 96, 48, 64);
+    decode(&net, 16, res, s4, a, b, 96, 48, 64);
     decode(&net, 8, b, s3, a, b, 64, 24, 48);
-    decode(&net, 4, a, s2, b, a, 48, 16, 32);
+    decode(&net, 4, b, s2, a, b, 48, 16, 32);
     decode(&net, 2, b, s1, a, b, 32, 16, 24);
-    depth(&net, 2, a, b, 24, 3, 1, 1, RELU);
-    point(&net, 2, b, a, 24, 16, RELU, NULL);
+    separable(&net, 2, b, NULL, a, 24, 0, 16);
     conv(&net, DENSE, 2, a, b, 16, 16, 3, 1, 1, RELU, NULL);
     attention(&net, b);
     heads(&net, b, a);

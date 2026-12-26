@@ -89,12 +89,12 @@ bubble_detector *bubble_detector_create(const void *weights, size_t size, int th
         detector->params[i] = unpack(bits);
     }
 
-    detector->run = bubble_net_scalar;
-#ifdef BUBBLE_DETECTOR_AVX
-    if (has_avx())
-        detector->run = bubble_net_simd;
-#elif defined(BUBBLE_DETECTOR_NEON)
+#if defined(BUBBLE_DETECTOR_NEON)
     detector->run = bubble_net_simd; /* Advanced SIMD is mandatory on AArch64. */
+#elif defined(BUBBLE_DETECTOR_AVX)
+    detector->run = has_avx() ? bubble_net_simd : bubble_net_scalar;
+#else
+    detector->run = bubble_net_scalar;
 #endif
 
     if (threads > 1 && !(detector->workers = bubble_pool_create(threads))) {
