@@ -20,12 +20,20 @@ static void fail(JNIEnv *env, const char *message) {
 
 JNIEXPORT jlong JNICALL Java_letmutex_bubblepop_NativeBubblePopC_create(JNIEnv *env, jobject self,
                                                                         jobject assets,
+                                                                        jstring asset_path,
                                                                         jint threads) {
     AAssetManager *manager = AAssetManager_fromJava(env, assets);
-    AAsset *asset =
-        manager ? AAssetManager_open(manager, "bubblepop.bin", AASSET_MODE_BUFFER) : NULL;
+    if (!manager || !asset_path) {
+        fail(env, "Cannot open model asset");
+        return 0;
+    }
+    const char *path = (*env)->GetStringUTFChars(env, asset_path, NULL);
+    if (!path)
+        return 0;
+    AAsset *asset = AAssetManager_open(manager, path, AASSET_MODE_BUFFER);
+    (*env)->ReleaseStringUTFChars(env, asset_path, path);
     if (!asset) {
-        fail(env, "Cannot open bubblepop.bin");
+        fail(env, "Cannot open model asset");
         return 0;
     }
     bubble_detector *detector =

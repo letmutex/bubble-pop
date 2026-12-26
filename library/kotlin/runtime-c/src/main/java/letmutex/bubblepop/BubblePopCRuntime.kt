@@ -32,7 +32,7 @@ private class AndroidBubblePopC(
 
     private fun initialize() {
         if (handle == 0L) {
-            handle = NativeBubblePopC.create(assets, threads)
+            handle = NativeBubblePopC.create(assets, MODEL_ASSET_PATH, threads)
             check(handle != 0L) { "Could not initialize $name" }
         }
     }
@@ -108,6 +108,8 @@ private class AndroidBubblePopC(
     }
 }
 
+private const val MODEL_ASSET_PATH = "bubblepop_fp16.bin"
+
 private fun TimeMark.ms() = elapsedNow().inWholeNanoseconds / 1_000_000.0
 
 private object NativeBubblePopC {
@@ -115,7 +117,7 @@ private object NativeBubblePopC {
         System.loadLibrary("bubblepop_c_jni")
     }
 
-    external fun create(assets: AssetManager, threads: Int): Long
+    external fun create(assets: AssetManager, assetPath: String, threads: Int): Long
     external fun warm(handle: Long)
     external fun destroy(handle: Long)
     external fun detect(
