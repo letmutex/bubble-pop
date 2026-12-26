@@ -1,5 +1,5 @@
-/* Compile the same fixed-shape kernels once for scalar and once for the
-   target SIMD ISA. Never enable AVX on the dispatch/portable objects. */
+/* The fixed-shape kernels share one source. Compile AVX separately so the
+   dispatch and portable objects remain safe on CPUs without AVX. */
 #include "internal.h"
 
 #if defined(BUBBLE_KERNEL_AVX)
@@ -54,48 +54,36 @@ static inline vec activate(vec v, activation a) {
     return v;
 }
 
-/* Six pixels per tile. On AArch64 NEON, use 4-wide (16-output) tiles when
-   possible to cut input reloads in half (24 accumulators + 4 weights fit in
-   32 registers) and indexed FMLA to eliminate scalar broadcast ops. */
+/* All pointwise channel counts are multiples of eight and row widths
+   are multiples of twelve. Residual additions may update res in place. */
 #if defined(BUBBLE_KERNEL_NEON)
-/* 4 pixels x 16 outputs = 16 accumulators + 4 input vectors + 4 weight vectors
-   = 24 registers (fits comfortably in 32 AArch64 NEON registers with zero spills). */
-static inline void tile4(const float *restrict x, int pixel_stride, int row_stride, int rows,
-                         int length, const float *restrict weights, const float *restrict bias,
-                         float *restrict out, const float *res, int co, activation act) {
-    vec a0 = load(bias), b0 = load(bias + 4), c0 = load(bias + 8), d0 = load(bias + 12);
-    vec a1 = a0, b1 = b0, c1 = c0, d1 = d0;
-    vec a2 = a0, b2 = b0, c2 = c0, d2 = d0;
-    vec a3 = a0, b3 = b0, c3 = c0, d3 = d0;
+/* Specialize for two or four output vectors. Keeping groups constant lets
+   the compiler keep the sums in registers and unroll the channel loops. */
+#ifdef _MSC_VER
+#define TILE_INLINE __forceinline
+#else
+#define TILE_INLINE inline __attribute__((always_inline))
+#endif
+static TILE_INLINE void tile4(const float *restrict x, int pixel_stride, int row_stride, int rows,
+                              int length, const float *restrict weights, const float *restrict bias,
+                              float *out, const float *res, int co, activation act, int groups) {
+    enum { pixels = 4, max_groups = 4 };
+    vec sum[pixels][max_groups];
+    for (int p = 0; p < pixels; p++)
+        for (int g = 0; g < groups; g++)
+            sum[p][g] = load(bias + g * V);
 
     for (int j = 0; j < rows; j++) {
         const float *r = x + j * row_stride;
-        int k = 0;
-        for (; k + 4 <= length; k += 4) {
-            vec x0 = load(r + k);
-            vec x1 = load(r + k + pixel_stride);
-            vec x2 = load(r + k + 2 * pixel_stride);
-            vec x3 = load(r + k + 3 * pixel_stride);
-#define LANE(l)                                                                                    \
+        for (int k = 0; k < length; k += V) {
+            vec input[pixels];
+            for (int p = 0; p < pixels; p++)
+                input[p] = load(r + p * pixel_stride + k);
+#define LANE(lane)                                                                                 \
     do {                                                                                           \
-        vec u = load(weights), v = load(weights + 4), w = load(weights + 8),                       \
-            z = load(weights + 12);                                                                \
-        a0 = vfmaq_laneq_f32(a0, u, x0, l);                                                        \
-        b0 = vfmaq_laneq_f32(b0, v, x0, l);                                                        \
-        c0 = vfmaq_laneq_f32(c0, w, x0, l);                                                        \
-        d0 = vfmaq_laneq_f32(d0, z, x0, l);                                                        \
-        a1 = vfmaq_laneq_f32(a1, u, x1, l);                                                        \
-        b1 = vfmaq_laneq_f32(b1, v, x1, l);                                                        \
-        c1 = vfmaq_laneq_f32(c1, w, x1, l);                                                        \
-        d1 = vfmaq_laneq_f32(d1, z, x1, l);                                                        \
-        a2 = vfmaq_laneq_f32(a2, u, x2, l);                                                        \
-        b2 = vfmaq_laneq_f32(b2, v, x2, l);                                                        \
-        c2 = vfmaq_laneq_f32(c2, w, x2, l);                                                        \
-        d2 = vfmaq_laneq_f32(d2, z, x2, l);                                                        \
-        a3 = vfmaq_laneq_f32(a3, u, x3, l);                                                        \
-        b3 = vfmaq_laneq_f32(b3, v, x3, l);                                                        \
-        c3 = vfmaq_laneq_f32(c3, w, x3, l);                                                        \
-        d3 = vfmaq_laneq_f32(d3, z, x3, l);                                                        \
+        for (int p = 0; p < pixels; p++)                                                           \
+            for (int g = 0; g < groups; g++)                                                       \
+                sum[p][g] = vfmaq_laneq_f32(sum[p][g], load(weights + g * V), input[p], lane);     \
         weights += co;                                                                             \
     } while (0)
             LANE(0);
@@ -104,161 +92,30 @@ static inline void tile4(const float *restrict x, int pixel_stride, int row_stri
             LANE(3);
 #undef LANE
         }
-        for (; k < length; k++, weights += co) {
-            vec u = load(weights), v = load(weights + 4), w = load(weights + 8),
-                z = load(weights + 12);
-#define STEP(i)                                                                                    \
-    do {                                                                                           \
-        vec f = splat(r[k + i * pixel_stride]);                                                    \
-        a##i = madd(f, u, a##i);                                                                   \
-        b##i = madd(f, v, b##i);                                                                   \
-        c##i = madd(f, w, c##i);                                                                   \
-        d##i = madd(f, z, d##i);                                                                   \
-    } while (0)
-            STEP(0);
-            STEP(1);
-            STEP(2);
-            STEP(3);
-#undef STEP
-        }
     }
 
-#define WRITE4(v, i)                                                                               \
-    do {                                                                                           \
-        vec val = activate(v, act);                                                                \
-        if (res)                                                                                   \
-            val = add(val, load(res + (i)));                                                       \
-        store(out + (i), val);                                                                     \
-    } while (0)
-#define DST4(j)                                                                                    \
-    do {                                                                                           \
-        WRITE4(a##j, (j)*co);                                                                      \
-        WRITE4(b##j, (j)*co + 4);                                                                  \
-        WRITE4(c##j, (j)*co + 8);                                                                  \
-        WRITE4(d##j, (j)*co + 12);                                                                 \
-    } while (0)
-    DST4(0);
-    DST4(1);
-    DST4(2);
-    DST4(3);
-#undef DST4
-#undef WRITE4
+    if (act != LINEAR)
+        for (int p = 0; p < pixels; p++)
+            for (int g = 0; g < groups; g++)
+                sum[p][g] = activate(sum[p][g], act);
+    if (res)
+        for (int p = 0; p < pixels; p++)
+            for (int g = 0; g < groups; g++)
+                sum[p][g] = add(sum[p][g], load(res + p * co + g * V));
+    for (int p = 0; p < pixels; p++)
+        for (int g = 0; g < groups; g++)
+            store(out + p * co + g * V, sum[p][g]);
 }
-static inline void tile2_px4(const float *restrict x, int pixel_stride, int row_stride, int rows,
-                             int length, const float *restrict weights, const float *restrict bias,
-                             float *restrict out, const float *res, int co, activation act,
-                             int pair) {
-    vec a0 = load(bias), a1 = a0, a2 = a0, a3 = a0;
-    vec b0 = pair ? load(bias + V) : a0, b1 = b0, b2 = b0, b3 = b0;
-    for (int j = 0; j < rows; j++) {
-        const float *r = x + j * row_stride;
-        int k = 0;
-        for (; k + 4 <= length; k += 4) {
-            vec x0 = load(r + k);
-            vec x1 = load(r + k + pixel_stride);
-            vec x2 = load(r + k + 2 * pixel_stride);
-            vec x3 = load(r + k + 3 * pixel_stride);
-#define LANE2_4(l)                                                                                 \
-    do {                                                                                           \
-        vec u = load(weights), v = pair ? load(weights + V) : u;                                   \
-        a0 = vfmaq_laneq_f32(a0, u, x0, l);                                                        \
-        a1 = vfmaq_laneq_f32(a1, u, x1, l);                                                        \
-        a2 = vfmaq_laneq_f32(a2, u, x2, l);                                                        \
-        a3 = vfmaq_laneq_f32(a3, u, x3, l);                                                        \
-        if (pair) {                                                                                \
-            b0 = vfmaq_laneq_f32(b0, v, x0, l);                                                    \
-            b1 = vfmaq_laneq_f32(b1, v, x1, l);                                                    \
-            b2 = vfmaq_laneq_f32(b2, v, x2, l);                                                    \
-            b3 = vfmaq_laneq_f32(b3, v, x3, l);                                                    \
-        }                                                                                          \
-        weights += co;                                                                             \
-    } while (0)
-            LANE2_4(0);
-            LANE2_4(1);
-            LANE2_4(2);
-            LANE2_4(3);
-#undef LANE2_4
-        }
-        for (; k < length; k++, weights += co) {
-            vec u = load(weights), v = pair ? load(weights + V) : u;
-#define ACC4(i)                                                                                    \
-    do {                                                                                           \
-        vec f = splat(r[k + i * pixel_stride]);                                                    \
-        a##i = madd(f, u, a##i);                                                                   \
-        if (pair)                                                                                  \
-            b##i = madd(f, v, b##i);                                                               \
-    } while (0)
-            ACC4(0);
-            ACC4(1);
-            ACC4(2);
-            ACC4(3);
-#undef ACC4
-        }
-    }
-#define WRITE2_4(v, i)                                                                             \
-    do {                                                                                           \
-        vec val = activate(v, act);                                                                \
-        if (res)                                                                                   \
-            val = add(val, load(res + (i)));                                                       \
-        store(out + (i), val);                                                                     \
-    } while (0)
-#define DST2_4(j)                                                                                  \
-    do {                                                                                           \
-        WRITE2_4(a##j, (j)*co);                                                                    \
-        if (pair)                                                                                  \
-            WRITE2_4(b##j, (j)*co + V);                                                            \
-    } while (0)
-    DST2_4(0);
-    DST2_4(1);
-    DST2_4(2);
-    DST2_4(3);
-#undef DST2_4
-#undef WRITE2_4
-}
-#endif
-
+#undef TILE_INLINE
+#elif defined(BUBBLE_KERNEL_AVX)
 static inline void tile(const float *restrict x, int pixel_stride, int row_stride, int rows,
                         int length, const float *restrict weights, const float *restrict bias,
-                        float *restrict out, const float *res, int co, activation act, int pair) {
+                        float *out, const float *res, int co, activation act, int pair) {
     vec a0 = load(bias), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0;
     vec b0 = pair ? load(bias + V) : a0, b1 = b0, b2 = b0, b3 = b0, b4 = b0, b5 = b0;
     for (int j = 0; j < rows; j++) {
         const float *r = x + j * row_stride;
         int k = 0;
-#if defined(BUBBLE_KERNEL_NEON)
-        for (; k + 4 <= length; k += 4) {
-            vec x0 = load(r + k);
-            vec x1 = load(r + k + pixel_stride);
-            vec x2 = load(r + k + 2 * pixel_stride);
-            vec x3 = load(r + k + 3 * pixel_stride);
-            vec x4 = load(r + k + 4 * pixel_stride);
-            vec x5 = load(r + k + 5 * pixel_stride);
-#define LANE2(l)                                                                                   \
-    do {                                                                                           \
-        vec u = load(weights), v = pair ? load(weights + V) : u;                                   \
-        a0 = vfmaq_laneq_f32(a0, u, x0, l);                                                        \
-        a1 = vfmaq_laneq_f32(a1, u, x1, l);                                                        \
-        a2 = vfmaq_laneq_f32(a2, u, x2, l);                                                        \
-        a3 = vfmaq_laneq_f32(a3, u, x3, l);                                                        \
-        a4 = vfmaq_laneq_f32(a4, u, x4, l);                                                        \
-        a5 = vfmaq_laneq_f32(a5, u, x5, l);                                                        \
-        if (pair) {                                                                                \
-            b0 = vfmaq_laneq_f32(b0, v, x0, l);                                                    \
-            b1 = vfmaq_laneq_f32(b1, v, x1, l);                                                    \
-            b2 = vfmaq_laneq_f32(b2, v, x2, l);                                                    \
-            b3 = vfmaq_laneq_f32(b3, v, x3, l);                                                    \
-            b4 = vfmaq_laneq_f32(b4, v, x4, l);                                                    \
-            b5 = vfmaq_laneq_f32(b5, v, x5, l);                                                    \
-        }                                                                                          \
-        weights += co;                                                                             \
-    } while (0)
-            LANE2(0);
-            LANE2(1);
-            LANE2(2);
-            LANE2(3);
-#undef LANE2
-        }
-#endif
         for (; k < length; k++, weights += co) {
             vec u = load(weights), v = pair ? load(weights + V) : u;
 #define ACC(i)                                                                                     \
@@ -299,160 +156,155 @@ static inline void tile(const float *restrict x, int pixel_stride, int row_strid
 #undef DST
 #undef WRITE
 }
+#else
+/* Keep the portable inner loop contiguous and independent across outputs
+   so compilers can vectorize it without changing the reduction order. */
+static void tile8(const float *x, int pixel_stride, int row_stride, int rows, int length,
+                  const float *weights, const float *bias, float *out, const float *res,
+                  int co, activation act) {
+    float sums[4][8];
+    for (int p = 0; p < 4; p++)
+        memcpy(sums[p], bias, sizeof sums[p]);
+    for (int j = 0; j < rows; j++) {
+        const float *r = x + j * row_stride;
+        for (int k = 0; k < length; k++, weights += co) {
+            for (int p = 0; p < 4; p++) {
+                float v = r[p * pixel_stride + k];
+                for (int i = 0; i < 8; i++)
+                    sums[p][i] += v * weights[i];
+            }
+        }
+    }
+    for (int p = 0; p < 4; p++) {
+        for (int i = 0; i < 8; i++) {
+            int off = p * co + i;
+            float v = activate(sums[p][i], act);
+            out[off] = res ? v + res[off] : v;
+        }
+    }
+}
+#endif
 
 static inline void point_row(const op *a, const float *x, float *out, const float *res, int ci) {
     int co = a->co;
-#if defined(BUBBLE_KERNEL_NEON)
-    if (co >= 4 * V) {
-        for (int p = 0; p < a->w; p += 4) {
-            int o = 0;
-            for (; o + 4 * V <= co; o += 4 * V)
-                tile4(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
-                      co, a->act);
-            for (; o + 2 * V <= co; o += 2 * V)
-                tile2_px4(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o,
-                          res ? res + o : NULL, co, a->act, 1);
-            if (o < co)
-                tile2_px4(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o,
-                          res ? res + o : NULL, co, a->act, 0);
-            x += 4 * ci;
-            out += 4 * co;
-            if (res)
-                res += 4 * co;
-        }
-        return;
-    }
+#if defined(BUBBLE_KERNEL_AVX)
+    const int pixels = 6;
+#else
+    const int pixels = 4;
 #endif
-    for (int p = 0; p < a->w; p += 6) {
+    for (int p = 0; p < a->w; p += pixels) {
         int o = 0;
-        for (; o + 2 * V <= co; o += 2 * V)
-            tile(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL, co,
-                 a->act, 1);
+#if defined(BUBBLE_KERNEL_AVX)
+        for (; o + 16 <= co; o += 16)
+            tile(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
+                 co, a->act, 1);
         if (o < co)
-            tile(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL, co,
-                 a->act, 0);
-        x += 6 * ci;
-        out += 6 * co;
+            tile(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
+                 co, a->act, 0);
+#elif defined(BUBBLE_KERNEL_NEON)
+        for (; o + 16 <= co; o += 16)
+            tile4(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
+                  co, a->act, 4);
+        if (o < co)
+            tile4(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
+                  co, a->act, 2);
+#else
+        for (; o < co; o += 8)
+            tile8(x, ci, 0, 1, ci, a->weights + o, a->bias + o, out + o, res ? res + o : NULL,
+                  co, a->act);
+#endif
+        x += pixels * ci;
+        out += pixels * co;
         if (res)
-            res += 6 * co;
+            res += pixels * co;
     }
 }
 
-static inline void dw3_row(const float *restrict r0, const float *restrict r1,
-                           const float *restrict r2, const float *restrict w,
-                           const float *restrict bias, float *restrict out, int width, int stride,
-                           int c, activation act) {
-    for (int i = 0; i < c; i += V) {
-        vec b = load(bias + i);
-        vec w0 = load(w + i);
-        vec w1 = load(w + c + i);
-        vec w2 = load(w + 2 * c + i);
-        vec w3 = load(w + 3 * c + i);
-        vec w4 = load(w + 4 * c + i);
-        vec w5 = load(w + 5 * c + i);
-        vec w6 = load(w + 6 * c + i);
-        vec w7 = load(w + 7 * c + i);
-        vec w8 = load(w + 8 * c + i);
-        const float *p0 = r0 + i;
-        const float *p1 = r1 + i;
-        const float *p2 = r2 + i;
-        float *dst = out + i;
-        if (stride == 1) {
-            int x = 0;
-            vec a0 = load(p0), a1 = load(p0 + c);
-            vec b0 = load(p1), b1 = load(p1 + c);
-            vec c0 = load(p2), c1 = load(p2 + c);
-            for (; x + 1 < width; x += 2) {
-                vec a2 = load(p0 + (x + 2) * c);
-                vec a3 = load(p0 + (x + 3) * c);
-                vec b2 = load(p1 + (x + 2) * c);
-                vec b3 = load(p1 + (x + 3) * c);
-                vec c2 = load(p2 + (x + 2) * c);
-                vec c3 = load(p2 + (x + 3) * c);
+#if defined(BUBBLE_KERNEL_NEON)
+/* For stride one, each input vector feeds up to three neighboring outputs. */
+static void dw3_unit(const float *const rows[3], const float *weights, const float *bias,
+                     float *restrict dst, int width, int c) {
+    enum { pixels = 8 };
+    for (int x = 0; x < width; x += pixels) {
+        if (x + pixels > width)
+            x = width - pixels;
+        for (int i = 0; i < c; i += V) {
+            vec v[pixels];
+            for (int n = 0; n < pixels; n++)
+                v[n] = load(bias + i);
+            for (int j = 0; j < 3; j++) {
+                const float *p = rows[j] + x * c + i;
+                const float *f = weights + j * 3 * c + i;
+                vec w0 = load(f), w1 = load(f + c), w2 = load(f + 2 * c);
+                for (int n = 0; n < pixels; n++) {
+                    v[n] = madd(load(p + n * c), w0, v[n]);
+                    v[n] = madd(load(p + (n + 1) * c), w1, v[n]);
+                    v[n] = madd(load(p + (n + 2) * c), w2, v[n]);
+                }
+            }
+            for (int n = 0; n < pixels; n++)
+                store(dst + (x + n) * c + i, activate(v[n], RELU));
+        }
+    }
+}
+#endif
 
-                vec v0 = madd(a0, w0, b);
-                vec v1 = madd(a1, w0, b);
-                v0 = madd(a1, w1, v0);
-                v1 = madd(a2, w1, v1);
-                v0 = madd(a2, w2, v0);
-                v1 = madd(a3, w2, v1);
-                v0 = madd(b0, w3, v0);
-                v1 = madd(b1, w3, v1);
-                v0 = madd(b1, w4, v0);
-                v1 = madd(b2, w4, v1);
-                v0 = madd(b2, w5, v0);
-                v1 = madd(b3, w5, v1);
-                v0 = madd(c0, w6, v0);
-                v1 = madd(c1, w6, v1);
-                v0 = madd(c1, w7, v0);
-                v1 = madd(c2, w7, v1);
-                v0 = madd(c2, w8, v0);
-                v1 = madd(c3, w8, v1);
-
-                store(dst + x * c, activate(v0, act));
-                store(dst + (x + 1) * c, activate(v1, act));
-                a0 = a2;
-                a1 = a3;
-                b0 = b2;
-                b1 = b3;
-                c0 = c2;
-                c1 = c3;
+/* Traverse channels together so wide rows are read in cache-line order. */
+static void dw3_row(const float *r0, const float *r1, const float *r2,
+                    const float *weights, const float *bias, float *restrict dst,
+                    int width, int stride, int c) {
+    const float *rows[] = {r0, r1, r2};
+#if defined(BUBBLE_KERNEL_NEON)
+    if (stride == 1 && width >= 8) {
+        dw3_unit(rows, weights, bias, dst, width, c);
+        return;
+    }
+#endif
+    const int step = stride * c;
+    /* Every interior is at least four pixels wide. Overlap the last tile
+       by at most three pixels to keep the border out of the hot loop. */
+    for (int x = 0; x < width; x += 4) {
+        if (x + 4 > width)
+            x = width - 4;
+        for (int i = 0; i < c; i += V) {
+            vec a = load(bias + i), b = a, d = a, e = a;
+            for (int j = 0; j < 3; j++) {
+                const float *p = rows[j] + x * step + i;
+                const float *w = weights + j * 3 * c + i;
+                for (int k = 0; k < 3; k++) {
+                    vec f = load(w + k * c);
+                    const float *q = p + k * c;
+                    a = madd(load(q), f, a);
+                    b = madd(load(q + step), f, b);
+                    d = madd(load(q + 2 * step), f, d);
+                    e = madd(load(q + 3 * step), f, e);
+                }
             }
-            for (; x < width; x++) {
-                vec a2 = load(p0 + (x + 2) * c);
-                vec b2 = load(p1 + (x + 2) * c);
-                vec c2 = load(p2 + (x + 2) * c);
-                vec v = madd(a0, w0, b);
-                v = madd(a1, w1, v);
-                v = madd(a2, w2, v);
-                v = madd(b0, w3, v);
-                v = madd(b1, w4, v);
-                v = madd(b2, w5, v);
-                v = madd(c0, w6, v);
-                v = madd(c1, w7, v);
-                v = madd(c2, w8, v);
-                store(dst + x * c, activate(v, act));
-                a0 = a1;
-                a1 = a2;
-                b0 = b1;
-                b1 = b2;
-                c0 = c1;
-                c1 = c2;
-            }
-        } else {
-            int step = stride * c;
-            for (int x = 0; x < width; x++, p0 += step, p1 += step, p2 += step, dst += c) {
-                vec v = madd(load(p0), w0, b);
-                v = madd(load(p0 + c), w1, v);
-                v = madd(load(p0 + 2 * c), w2, v);
-                v = madd(load(p1), w3, v);
-                v = madd(load(p1 + c), w4, v);
-                v = madd(load(p1 + 2 * c), w5, v);
-                v = madd(load(p2), w6, v);
-                v = madd(load(p2 + c), w7, v);
-                v = madd(load(p2 + 2 * c), w8, v);
-                store(dst, activate(v, act));
-            }
+            float *out = dst + x * c + i;
+            store(out, activate(a, RELU));
+            store(out + c, activate(b, RELU));
+            store(out + 2 * c, activate(d, RELU));
+            store(out + 3 * c, activate(e, RELU));
         }
     }
 }
 
 /* Hoist border checks out of the channel loop. Four independent groups
    let the 25 taps overlap without spilling a full image to a pad buffer. */
-static void dw5(const op *a, int top, int left, float *dst) {
+static void depth_pixel(const op *a, int top, int left, float *dst) {
     int c = a->ci;
     int w = a->w * a->stride;
     int h = a->h * a->stride;
     const float *pixel[25];
     const float *weight[25];
     int count = 0;
-    for (int j = 0; j < 5; j++) {
-        for (int k = 0; k < 5; k++) {
-            int y = top + j;
-            int x = left + k;
+    for (int j = 0; j < a->k; j++) {
+        for (int k = 0; k < a->k; k++) {
+            int y = top + j * a->dilation;
+            int x = left + k * a->dilation;
             if ((unsigned)y < (unsigned)h && (unsigned)x < (unsigned)w) {
                 pixel[count] = a->x + (y * w + x) * c;
-                weight[count++] = a->weights + (j * 5 + k) * c;
+                weight[count++] = a->weights + (j * a->k + k) * c;
             }
         }
     }
@@ -470,88 +322,63 @@ static void dw5(const op *a, int top, int left, float *dst) {
             v2 = madd(load(x + 2 * V), load(w + 2 * V), v2);
             v3 = madd(load(x + 3 * V), load(w + 3 * V), v3);
         }
-        store(dst + i, activate(v0, SWISH));
-        store(dst + i + V, activate(v1, SWISH));
-        store(dst + i + 2 * V, activate(v2, SWISH));
-        store(dst + i + 3 * V, activate(v3, SWISH));
+        store(dst + i, activate(v0, a->act));
+        store(dst + i + V, activate(v1, a->act));
+        store(dst + i + 2 * V, activate(v2, a->act));
+        store(dst + i + 3 * V, activate(v3, a->act));
     }
     for (; i < c; i += V) {
         vec v = load(a->bias + i);
         for (int j = 0; j < count; j++)
             v = madd(load(pixel[j] + i), load(weight[j] + i), v);
-        store(dst + i, activate(v, SWISH));
-    }
-}
-
-static void dw5_interior_pixel(const op *a, int top, int left, float *dst) {
-    int c = a->ci;
-    int w = a->w * a->stride;
-    int row_step = w * c;
-    const float *base = a->x + (top * w + left) * c;
-    const float *wt = a->weights;
-    int i = 0;
-    for (; i + 4 * V <= c; i += 4 * V) {
-        vec v0 = load(a->bias + i);
-        vec v1 = load(a->bias + i + V);
-        vec v2 = load(a->bias + i + 2 * V);
-        vec v3 = load(a->bias + i + 3 * V);
-        for (int j = 0; j < 5; j++) {
-            const float *px = base + j * row_step + i;
-            const float *pw = wt + j * 5 * c + i;
-            for (int k = 0; k < 5; k++, px += c, pw += c) {
-                v0 = madd(load(px), load(pw), v0);
-                v1 = madd(load(px + V), load(pw + V), v1);
-                v2 = madd(load(px + 2 * V), load(pw + 2 * V), v2);
-                v3 = madd(load(px + 3 * V), load(pw + 3 * V), v3);
-            }
-        }
-        store(dst + i, activate(v0, SWISH));
-        store(dst + i + V, activate(v1, SWISH));
-        store(dst + i + 2 * V, activate(v2, SWISH));
-        store(dst + i + 3 * V, activate(v3, SWISH));
-    }
-    for (; i < c; i += V) {
-        vec v = load(a->bias + i);
-        for (int j = 0; j < 5; j++) {
-            const float *px = base + j * row_step + i;
-            const float *pw = wt + j * 5 * c + i;
-            for (int k = 0; k < 5; k++, px += c, pw += c)
-                v = madd(load(px), load(pw), v);
-        }
-        store(dst + i, activate(v, SWISH));
-    }
-}
-
-static void depth_pixel(const op *a, int top, int left, float *dst) {
-    int c = a->ci;
-    int s = a->stride;
-    int k = a->k;
-    int d = a->dilation;
-    int w = a->w * s;
-    int h = a->h * s;
-    if (k == 5) {
-        if (left >= 0 && top >= 0 && left + 4 < w && top + 4 < h)
-            dw5_interior_pixel(a, top, left, dst);
-        else
-            dw5(a, top, left, dst);
-        return;
-    }
-    for (int i = 0; i < c; i += V) {
-        vec v = load(a->bias + i);
-        for (int j = 0; j < k; j++) {
-            for (int l = 0; l < k; l++) {
-                int xx = left + l * d;
-                int yy = top + j * d;
-                if ((unsigned)xx < (unsigned)w && (unsigned)yy < (unsigned)h)
-                    v = madd(load(a->x + (yy * w + xx) * c + i),
-                             load(a->weights + (j * k + l) * c + i), v);
-            }
-        }
         store(dst + i, activate(v, a->act));
     }
 }
 
-static void depth_row(const op *a, int y) {
+#if defined(BUBBLE_KERNEL_NEON)
+/* Share each tap across four neighboring pixels, processing two NEON
+   vectors per pixel. All 5x5 layers use SWISH and a multiple of 8 channels. */
+static void dw5_row(const op *a, int top, float *dst) {
+    int c = a->ci;
+    int w = a->w;
+    for (int x = 0; x < 2; x++) {
+        int last = a->w - 1 - x;
+        depth_pixel(a, top, x - 2, dst + x * c);
+        depth_pixel(a, top, last - 2, dst + last * c);
+    }
+
+    /* The two-pixel border leaves a multiple of four interior outputs. */
+    for (int x = 2; x < w - 2; x += 4) {
+        const float *base = a->x + (top * w + x - 2) * c;
+        for (int i = 0; i < c; i += 2 * V) {
+            vec lo[4], hi[4];
+            for (int n = 0; n < 4; n++) {
+                lo[n] = load(a->bias + i);
+                hi[n] = load(a->bias + i + V);
+            }
+            for (int j = 0; j < 5; j++) {
+                const float *p = base + j * w * c + i;
+                const float *f = a->weights + j * 5 * c + i;
+                for (int k = 0; k < 5; k++) {
+                    vec u = load(f + k * c), v = load(f + k * c + V);
+                    for (int n = 0; n < 4; n++) {
+                        const float *q = p + (k + n) * c;
+                        lo[n] = madd(load(q), u, lo[n]);
+                        hi[n] = madd(load(q + V), v, hi[n]);
+                    }
+                }
+            }
+            for (int n = 0; n < 4; n++) {
+                float *out = dst + (x + n) * c + i;
+                store(out, activate(lo[n], SWISH));
+                store(out + V, activate(hi[n], SWISH));
+            }
+        }
+    }
+}
+#endif
+
+static void depth_row(const op *a, int y, float *dst) {
     int c = a->ci;
     int s = a->stride;
     int k = a->k;
@@ -559,10 +386,15 @@ static void depth_row(const op *a, int y) {
     int w = a->w * s;
     int h = a->h * s;
     int pad = k / 2 * d;
-    float *dst = a->out + y * a->w * c;
     int top = y * s - pad;
 
-    if (k == 3 && d == 1 && top >= 0 && top + 2 < h) {
+#if defined(BUBBLE_KERNEL_NEON)
+    if (k == 5 && s == 1 && d == 1 && a->act == SWISH && top >= 0 && top + 4 < h) {
+        dw5_row(a, top, dst);
+        return;
+    }
+#endif
+    if (k == 3 && d == 1 && a->act == RELU && top >= 0 && top + 2 < h) {
         int x0 = 0;
         while (x0 < a->w && x0 * s - pad < 0) {
             depth_pixel(a, top, x0 * s - pad, dst + x0 * c);
@@ -571,12 +403,12 @@ static void depth_row(const op *a, int y) {
         int x1 = a->w;
         while (x1 > x0 && (x1 - 1) * s - pad + 2 >= w)
             x1--;
-        if (x1 > x0) {
+        if (x1 - x0 >= 4) {
             const float *r = a->x + (top * w + x0 * s - pad) * c;
-            dw3_row(r, r + w * c, r + 2 * w * c, a->weights, a->bias, dst + x0 * c, x1 - x0, s, c,
-                    a->act);
+            dw3_row(r, r + w * c, r + 2 * w * c, a->weights, a->bias, dst + x0 * c, x1 - x0, s, c);
+            x0 = x1;
         }
-        for (int x = x1; x < a->w; x++)
+        for (int x = x0; x < a->w; x++)
             depth_pixel(a, top, x * s - pad, dst + x * c);
         return;
     }
@@ -606,22 +438,26 @@ static void spatial_row(const op *a, int y) {
                     v = madd(splat(r[1]), load(f + 16), v);
                     v = madd(splat(r[2]), load(f + 32), v);
                 }
-                store(dst + o, activate(v, SWISH));
+                store(dst + o, activate(v, a->act));
             }
             x++;
         } else if (a->type == DENSE && left >= 0 && top >= 0 && top + 2 < h &&
-#if defined(BUBBLE_KERNEL_NEON)
-                   left + 5 < w) {
-            tile4(a->x + (top * w + left) * 16, 16, w * 16, 3, 48, a->weights, a->bias, dst, NULL,
-                  16, RELU);
-            x += 4;
-#else
+#if defined(BUBBLE_KERNEL_AVX)
                    left + 7 < w) {
-            for (int o = 0; o < 16; o += 2 * V) {
-                tile(a->x + (top * w + left) * 16, 16, w * 16, 3, 48, a->weights + o, a->bias + o,
-                     dst + o, NULL, 16, RELU, 1);
-            }
+            tile(a->x + (top * w + left) * 16, 16, w * 16, 3, 48, a->weights, a->bias,
+                 dst, NULL, 16, RELU, 1);
             x += 6;
+#else
+                   left + 5 < w) {
+#if defined(BUBBLE_KERNEL_NEON)
+            tile4(a->x + (top * w + left) * 16, 16, w * 16, 3, 48, a->weights, a->bias, dst, NULL,
+                  16, RELU, 4);
+#else
+            for (int o = 0; o < 16; o += 8)
+                tile8(a->x + (top * w + left) * 16, 16, w * 16, 3, 48, a->weights + o,
+                      a->bias + o, dst + o, NULL, 16, RELU);
+#endif
+            x += 4;
 #endif
         } else {
             for (int o = 0; o < 16; o += V) {
@@ -721,7 +557,7 @@ static void decoder(const op *a, int first, int end, float *buf) {
     resize_row(a, first, r1);
     for (int y = first; y < end; y++) {
         resize_row(a, y + 1, r2);
-        dw3_row(r0, r1, r2, a->dw, a->db, dw, a->w, 1, c, RELU);
+        dw3_row(r0, r1, r2, a->dw, a->db, dw, a->w, 1, c);
         point_row(a, dw, a->out + y * a->w * a->co, NULL, c);
         float *tmp = r0;
         r0 = r1;
@@ -730,38 +566,21 @@ static void decoder(const op *a, int first, int end, float *buf) {
     }
 }
 
-static float head_filter(const float *g, int w, int h, int x, int y, const float *weights) {
-    float v = weights[9];
-    for (int j = -1; j <= 1; j++) {
-        int yy = y + j;
-        if ((unsigned)yy >= (unsigned)h)
-            continue;
-        for (int i = -1; i <= 1; i++) {
-            int xx = x + i;
-            if ((unsigned)xx < (unsigned)w)
-                v += g[3 * (yy * w + xx)] * weights[(j + 1) * 3 + i + 1];
-        }
-    }
-    return v;
-}
-
-static void head_proj_row(const op *a, int y) {
+/* Project the eight-channel row immediately. Only boundary and tail
+   feed the mask correction, so leave the third model output unevaluated. */
+static void head_proj_row(const op *a, int y, float *buf) {
     int w = a->w;
-    const float *weights = a->weights;
-    const float *x = a->x + y * w * 8;
-    float *out = a->out + y * w * 3;
-    float b0 = weights[24], b1 = weights[25], b2 = weights[26];
-    for (int p = 0; p < w; p++, x += 8, out += 3) {
-        float s0 = b0, s1 = b1, s2 = b2;
+    point_row(a, a->x + y * w * a->ci, buf, NULL, a->ci);
+    const float *weights = a->projection;
+    float *out = a->out + y * w * 2;
+    for (int p = 0; p < w; p++, buf += 8, out += 2) {
+        float s0 = weights[24], s1 = weights[25];
         for (int i = 0; i < 8; i++) {
-            float xi = x[i];
-            s0 += xi * weights[i * 3];
-            s1 += xi * weights[i * 3 + 1];
-            s2 += xi * weights[i * 3 + 2];
+            s0 += buf[i] * weights[i * 3];
+            s1 += buf[i] * weights[i * 3 + 1];
         }
         out[0] = s0;
         out[1] = s1;
-        out[2] = s2;
     }
 }
 
@@ -789,8 +608,21 @@ static void heads_row(const op *a, int y) {
 
     for (int x = 0; x < w; x++) {
         int i = y * w + x;
-        float b = head_filter(g, w, h, x, y, boundary);
-        float t = head_filter(g + 1, w, h, x, y, tail);
+        float b = boundary[9], t = tail[9];
+        for (int j = -1; j <= 1; j++) {
+            int yy = y + j;
+            if ((unsigned)yy >= (unsigned)h)
+                continue;
+            for (int k = -1; k <= 1; k++) {
+                int xx = x + k;
+                if ((unsigned)xx < (unsigned)w) {
+                    int tap = (j + 1) * 3 + k + 1;
+                    const float *p = g + 2 * (yy * w + xx);
+                    b += p[0] * boundary[tap];
+                    t += p[1] * tail[tap];
+                }
+            }
+        }
         float delta = t - b;
         float m = mask[16];
         float c = conf[16];
@@ -810,9 +642,19 @@ void RUN(const op *a, int first, int end, float *buf) {
         decoder(a, first, end, buf);
         return;
     }
+    if (a->type == SEPARABLE) {
+        op depth = *a;
+        depth.weights = a->dw;
+        depth.bias = a->db;
+        for (int y = first; y < end; y++) {
+            depth_row(&depth, y, buf);
+            point_row(a, buf, a->out + y * a->w * a->co, NULL, a->ci);
+        }
+        return;
+    }
     if (a->type == HEAD_PROJ) {
         for (int y = first; y < end; y++)
-            head_proj_row(a, y);
+            head_proj_row(a, y, buf);
         return;
     }
     if (a->type == HEADS) {
@@ -831,7 +673,7 @@ void RUN(const op *a, int first, int end, float *buf) {
             point_row(a, a->x + y * a->w * a->ci, a->out + off, a->skip ? a->skip + off : NULL,
                       a->ci);
         } else if (a->type == DEPTH) {
-            depth_row(a, y);
+            depth_row(a, y, a->out + y * a->w * a->ci);
         } else {
             spatial_row(a, y);
         }

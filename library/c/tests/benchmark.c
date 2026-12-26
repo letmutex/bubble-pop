@@ -68,9 +68,14 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifdef BUBBLE_DETECTOR_NEON
+    const char *backend = "SIMD";
+#else
+    const char *backend = detector->run == bubble_net_scalar ? "scalar" : "SIMD";
+#endif
     printf("%s %d threads, %d runs: pre %.2f ms, inference %.2f ms, post %.2f ms, total %.2f ms, "
            "%u bubbles\n",
-           detector->run == bubble_net_scalar ? "scalar" : "SIMD", threads, runs, pre / runs,
+           backend, threads, runs, pre / runs,
            infer / runs, post / runs, (pre + infer + post) / runs, result.count);
 
     if (argc > 5) {

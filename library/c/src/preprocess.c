@@ -31,9 +31,19 @@ letterbox bubble_detector_prepare(float *dst, const uint8_t *src, int width, int
     int rh = (int)fmaxf(1, roundf(height * scale));
     letterbox box = {(W - rw) / 2, (H - rh) / 2, rw, rh, scale};
 
+    int resize = rw != width || rh != height;
+    /* Without interpolation, an 8-bit gray sample has just 256 possible
+       normalized values. Keep the same division order as the resize path. */
+    float normalized[256];
+    if (!resize && format == BUBBLE_FORMAT_GRAY8) {
+        for (int i = 0; i < 256; i++)
+            normalized[i] = (i / 255.f - .449f) / .226f;
+    }
     sample xs[W];
-    for (int i = 0; i < rw; i++)
-        xs[i] = mapping(i, width, rw);
+    if (resize) {
+        for (int i = 0; i < rw; i++)
+            xs[i] = mapping(i, width, rw);
+    }
 
     const size_t step = format == BUBBLE_FORMAT_GRAY8 ? 1 : format == BUBBLE_FORMAT_RGB8 ? 3 : 4;
     const float white = (1.f - .449f) / .226f;
@@ -49,6 +59,17 @@ letterbox bubble_detector_prepare(float *dst, const uint8_t *src, int width, int
         for (int x = box.left + rw; x < W; x++)
             dst[x] = white;
 
+        if (!resize) {
+            const uint8_t *row = src + stride * (y - box.top);
+            if (format == BUBBLE_FORMAT_GRAY8) {
+                for (int x = 0; x < rw; x++)
+                    dst[x + box.left] = normalized[row[x]];
+            } else {
+                for (int x = 0; x < rw; x++)
+                    dst[x + box.left] = (gray(row + step * x, format) / 255.f - .449f) / .226f;
+            }
+            continue;
+        }
         sample sy = mapping(y - box.top, height, rh);
         const uint8_t *a = src + stride * sy.a;
         const uint8_t *b = src + stride * sy.b;

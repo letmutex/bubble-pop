@@ -42,8 +42,8 @@ typedef struct {
 struct pool {
     mutex lock;
     cond start;
-    cond done;
 #ifdef _WIN32
+    cond done;
     unsigned generation;
     int pending;
     int stop;
@@ -161,7 +161,6 @@ void bubble_pool_free(pool *p) {
     DeleteCriticalSection(&p->lock);
 #else
     pthread_cond_destroy(&p->start);
-    pthread_cond_destroy(&p->done);
     pthread_mutex_destroy(&p->lock);
 #endif
     free(p);
@@ -181,12 +180,6 @@ pool *bubble_pool_create(int threads) {
         return NULL;
     }
     if (pthread_cond_init(&p->start, NULL)) {
-        pthread_mutex_destroy(&p->lock);
-        free(p);
-        return NULL;
-    }
-    if (pthread_cond_init(&p->done, NULL)) {
-        pthread_cond_destroy(&p->start);
         pthread_mutex_destroy(&p->lock);
         free(p);
         return NULL;
@@ -231,11 +224,12 @@ void bubble_net_execute(bubble_detector *detector, const op *layer) {
         WAIT(&p->done, &p->lock);
     UNLOCK(&p->lock);
 #else
-    int chunk = (layer->h + p->count * 8 - 1) / (p->count * 8);
-    if (layer->type == DECODE && chunk < 16)
-        chunk = 16;
-    if (chunk < 1)
-        chunk = 1;
+    /* Small chunks balance fast and slow cores. Each decoder chunk must
+       recreate two halo rows, so amortize that cost over at least 8 rows. */
+    int chunks = p->count * 32;
+    int chunk = (layer->h + chunks - 1) / chunks;
+    if (layer->type == DECODE && chunk < 8)
+        chunk = 8;
     p->job = layer;
     p->detector = detector;
     p->chunk = chunk;

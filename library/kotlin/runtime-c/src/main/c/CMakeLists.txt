@@ -5,8 +5,9 @@ set(C_ENGINE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../c")
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory("${C_ENGINE}" engine)
-# Keep inference optimized in debug sample builds too.
-target_compile_options(bubblepop PRIVATE -O3)
+# Keep the engine's size settings for release builds. Use full optimization
+# for the vector kernels in both the sample and the packaged library.
+target_compile_options(bubblepop PRIVATE "$<$<CONFIG:Debug>:-O3>")
 if(TARGET bubblepop_vector)
     target_compile_options(bubblepop_vector PRIVATE -O3)
 endif()

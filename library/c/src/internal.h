@@ -32,6 +32,7 @@ typedef enum {
     STEM,
     DENSE,
     DECODE,
+    SEPARABLE,
     HEAD_PROJ,
     HEADS,
     GATE,
@@ -56,6 +57,7 @@ typedef struct {
     int fused;
     const float *dw;
     const float *db;
+    const float *projection;
 } op;
 
 typedef void (*kernel)(const op *, int, int, float *);
