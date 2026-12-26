@@ -1,7 +1,8 @@
 # BubblePop
 
--Kotlin APIs for bubble detection, with separate BubblePop LiteRT, BubblePop C, and YOLO LiteRT runtimes.
--Currently, only Android target is supported.
+Kotlin APIs for bubble detection, with separate BubblePop LiteRT, BubblePop C, and YOLO LiteRT runtimes.
+
+Currently, only Android target is supported.
 
 ## Runtimes
 
