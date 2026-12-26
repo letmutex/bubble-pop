@@ -5,11 +5,13 @@ on:
     branches: ["main", "master"]
     paths:
       - "library/kotlin/**"
+      - "library/c/**"
       - ".github/workflows/kotlin*.yml"
   pull_request:
     branches: ["main", "master"]
     paths:
       - "library/kotlin/**"
+      - "library/c/**"
       - ".github/workflows/kotlin*.yml"
   workflow_dispatch:
 
@@ -47,4 +49,4 @@ jobs:
         run: ./gradlew check --no-configuration-cache
 
       - name: Build Android packages
-        run: ./gradlew assembleDebug --no-configuration-cache
+        run: ./gradlew assembleDebug :sample:androidApp:assembleDebugAndroidTest --no-configuration-cache

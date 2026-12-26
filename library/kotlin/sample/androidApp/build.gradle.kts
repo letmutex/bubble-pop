@@ -17,6 +17,12 @@ android {
 
     }
 
+    sourceSets {
+        getByName("androidTest") {
+            assets.directories.add("../../../rust/assets")
+        }
+    }
+
     buildFeatures {
         compose = true
     }
@@ -39,6 +45,7 @@ android {
 dependencies {
     implementation(project(":core"))
     implementation(project(":runtime-bubblepop"))
+    implementation(project(":runtime-c"))
     implementation(project(":runtime-yolo"))
 
     val composeBom = platform("androidx.compose:compose-bom:2026.08.00")

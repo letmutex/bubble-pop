@@ -50,6 +50,7 @@ uv run export.py model.pt --format tflite-fp16 --output model_fp16.tflite
 
 ## Bindings
 
+- [C (Android, Linux, macOS, Windows)](./library/c)
 - [Kotlin (Android)](./library/kotlin)
 - [Rust](./library/rust)
 
