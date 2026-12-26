@@ -115,11 +115,41 @@ def export_tflite(model, output):
         shutil.copyfile(generated, output)
 
 
+@torch.inference_mode()
+def export_c(model, output):
+    """BubblePop C model v1: fixed Small graph, folded HWIO kernels and biases."""
+    import struct
+
+    if model.variant != "small":
+        raise ValueError("C export requires the MobileNetV3-Small checkpoint")
+    layers = list(model.modules())
+    data = bytearray()
+    for i, layer in enumerate(layers):
+        if isinstance(layer, nn.Conv1d):  # ECA has no bias
+            params = [layer.weight]
+        elif isinstance(layer, nn.Conv2d):
+            if layer.bias is None:
+                layer = nn.utils.fuse_conv_bn_eval(layer, layers[i + 1])
+            params = [layer.weight.permute(2, 3, 1, 0), layer.bias]
+        else:
+            continue
+        for param in params:
+            values = param.cpu().numpy().astype("<f2")
+            if not np.isfinite(values).all():
+                raise ValueError("Non-finite half precision parameter")
+            data.extend(values.tobytes())
+    checksum = 2166136261
+    for byte in data:
+        checksum = ((checksum ^ byte) * 16777619) & 0xffffffff
+    header = struct.pack("<16sII", b"BUBBLEPOP_MODEL\0", 1, checksum)
+    output.write_bytes(header + data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Training .pth checkpoint; FP16 ONNX also accepted for WASM")
     parser.add_argument("--format", required=True,
-                        choices=["pt", "onnx-fp16", "onnx-fp16-wasm", "tflite-fp16"])
+                        choices=["c", "pt", "onnx-fp16", "onnx-fp16-wasm", "tflite-fp16"])
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output = args.output.resolve()
@@ -128,7 +158,9 @@ def main():
         prepare_wasm(args.source, args.output)
     else:
         model, _ = load_model(args.source)
-        if args.format == "pt":
+        if args.format == "c":
+            export_c(model, args.output)
+        elif args.format == "pt":
             export_torchscript(model, args.output)
         elif args.format == "onnx-fp16":
             export_onnx(model, args.output, fp16=True)

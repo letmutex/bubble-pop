@@ -17,5 +17,6 @@ dependencyResolutionManagement {
 rootProject.name = "bubblepop"
 include(":core")
 include(":runtime-bubblepop")
+include(":runtime-c")
 include(":runtime-yolo")
 include(":sample:androidApp")

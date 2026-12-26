@@ -62,23 +62,13 @@ fun BubbleExtractorApp() {
     val context = LocalContext.current
     val detector = remember { BubbleDetector() }
     val runtimeOptions = remember {
+        val app = context.applicationContext
         listOf(
-            SampleRuntimeOption(
-                label = "BubblePop CPU",
-                runtime = BubblePopRuntime(context.applicationContext, LiteRtBackend.CPU),
-            ),
-            SampleRuntimeOption(
-                label = "BubblePop GPU",
-                runtime = BubblePopRuntime(context.applicationContext, LiteRtBackend.GPU_FP16),
-            ),
-            SampleRuntimeOption(
-                label = "YOLO CPU",
-                runtime = YoloRuntime(context.applicationContext, LiteRtBackend.CPU),
-            ),
-            SampleRuntimeOption(
-                label = "YOLO GPU",
-                runtime = YoloRuntime(context.applicationContext, LiteRtBackend.GPU_FP16),
-            ),
+            SampleRuntimeOption("BubblePop C CPU") { BubblePopCRuntime(app) },
+            SampleRuntimeOption("BubblePop LiteRT CPU") { BubblePopRuntime(app, LiteRtBackend.CPU) },
+            SampleRuntimeOption("BubblePop LiteRT GPU") { BubblePopRuntime(app, LiteRtBackend.GPU_FP16) },
+            SampleRuntimeOption("YOLO CPU") { YoloRuntime(app, LiteRtBackend.CPU) },
+            SampleRuntimeOption("YOLO GPU") { YoloRuntime(app, LiteRtBackend.GPU_FP16) },
         )
     }
     val scope = rememberCoroutineScope()
@@ -90,7 +80,7 @@ fun BubbleExtractorApp() {
     var error by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(runtimeOptions) {
-        onDispose { runtimeOptions.forEach { it.runtime.release() } }
+        onDispose { runtimeOptions.forEach { it.release() } }
     }
 
     fun run(image: Uri, runtime: BubbleRuntime = selectedRuntimeOption.runtime) {
@@ -217,10 +207,15 @@ private fun decodeUriToBitmap(context: Context, uri: Uri): Bitmap {
     }
 }
 
-private data class SampleRuntimeOption(
-    val label: String,
-    val runtime: BubbleRuntime,
-)
+private class SampleRuntimeOption(val label: String, create: () -> BubbleRuntime) {
+    // Using the C backend alone should never load LiteRT.
+    private val instance = lazy(create)
+    val runtime by instance
+
+    fun release() {
+        if (instance.isInitialized()) runtime.release()
+    }
+}
 
 private fun Double.ms(): String = String.format(Locale.US, "%.1f ms", this)
 
