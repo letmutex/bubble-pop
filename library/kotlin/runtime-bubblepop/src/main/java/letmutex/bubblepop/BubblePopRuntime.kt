@@ -128,7 +128,7 @@ private fun LiteRtBackend.nativeId(): Int = when (this) {
     LiteRtBackend.GPU_FP16 -> 1
 }
 
-private const val MODEL_ASSET_PATH = "model_fp16.tflite"
+private const val MODEL_ASSET_PATH = "bubblepop_fp16.tflite"
 private const val MODEL_TOKEN = "mobilev3_unet"
 
 // Order matches MakePayload in runtime_native.cpp.

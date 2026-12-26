@@ -62,7 +62,7 @@ if(BUBBLE_DETECTOR_TESTS)
     enable_testing()
     add_executable(bubblepop_test tests/test.c)
     target_link_libraries(bubblepop_test PRIVATE bubblepop)
-    add_test(NAME smoke COMMAND bubblepop_test "${CMAKE_CURRENT_SOURCE_DIR}/models/bubblepop.bin")
+    add_test(NAME smoke COMMAND bubblepop_test "${CMAKE_CURRENT_SOURCE_DIR}/models/bubblepop_fp16.bin")
 
     if(NOT BUILD_SHARED_LIBS)
         add_executable(bubblepop_components tests/components.c)

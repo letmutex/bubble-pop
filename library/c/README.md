@@ -31,7 +31,7 @@ cmake --build build/android
 
 ## Usage
 
-Load [models/bubblepop.bin](models/bubblepop.bin) as bytes, create a detector, and reuse it
+Load [models/bubblepop_fp16.bin](models/bubblepop_fp16.bin) as bytes, create a detector, and reuse it
 across images. The original weight buffer can be freed after creation.
 
 ```c
@@ -70,12 +70,12 @@ int detect_page(const void *model, size_t size, const uint8_t *rgba,
 ## Export and Benchmark
 
 ```sh
-python export.py model.pt --format c --output library/c/models/bubblepop.bin
+python export.py model.pt --format c --output library/c/models/bubblepop_fp16.bin
 ```
 
 With `-DBUBBLE_DETECTOR_TESTS=ON` (static build):
 
 ```sh
-build/c/bubblepop_bench library/c/models/bubblepop.bin 2 20
+build/c/bubblepop_bench library/c/models/bubblepop_fp16.bin 2 20
 python library/c/tests/parity.py build/c/bubblepop_bench
 ```

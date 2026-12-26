@@ -14,8 +14,8 @@ runtime.allocate_tensors()
 output = runtime.get_output_details()[0]["index"]
 inp = runtime.get_input_details()[0]["index"]
 binary = Path(sys.argv[1]).resolve()
-weights = root / "library/c/models/bubblepop.bin"
-for page, expected in (("page-1.jpg", 8), ("page-2.jpg", 7)):
+weights = root / "library/c/models/bubblepop_fp16.bin"
+for page, expected in (("page-1.jpg", 10), ("page-2.jpg", 7)):
     rgb = Image.open(root / "web-demo/assets" / page).convert("RGB")
     image = rgb.convert("L")
     scale = min(768/image.width, 1024/image.height)
